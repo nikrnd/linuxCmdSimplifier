@@ -888,7 +888,7 @@ edit_wifi() {
         fi
         cur=""
         for i in "${!ssids[@]}"; do [[ "${ssids[$i]}" == "$ssid" ]] && cur="${labels[$i]}"; done
-        ui_list "Reti Wi-Fi · ${dev}" "$crumb" "${#ssids[@]} reti trovate. Digita per filtrare per nome." "$cur" 1 2 "${labels[@]}" "$rescan" "$manual" || return 0
+        ui_list "Reti Wi-Fi · ${dev}" "$crumb" "$( (( ${#ssids[@]} == 1 )) && printf '1 rete trovata' || printf '%s reti trovate' "${#ssids[@]}"). Digita per filtrare per nome." "$cur" 1 2 "${labels[@]}" "$rescan" "$manual" || return 0
         if [[ "$UI_RESULT" == "$rescan" ]]; then
           scanned=0; continue
         elif [[ "$UI_RESULT" == "$manual" ]]; then
@@ -1106,7 +1106,7 @@ setup_locale() {
     pkg_install musl-locales >/dev/null 2>&1 || warn "Installazione di musl-locales non riuscita."
     local f=/etc/profile.d/zz-linux-setup-locale.sh
     backup_file "$f"
-    printf '# Generato da linux-setup\nexport LANG=%s\nexport LC_ALL=\n' "$LOCALE" > "$f"
+    printf '# Generato da linux-setup\nexport LANG=%s\n' "$LOCALE" > "$f"
     chmod 644 "$f"
     if has_systemd && command -v localectl >/dev/null 2>&1; then
       backup_file /etc/locale.conf
