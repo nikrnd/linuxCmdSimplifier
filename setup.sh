@@ -13,7 +13,7 @@ set -Eeuo pipefail
 shopt -s extglob
 export DEBIAN_FRONTEND=noninteractive
 
-SCRIPT_VERSION="2.0.0"
+SCRIPT_VERSION="2.0.1"
 TIMEZONE="Europe/Rome"
 LOCALE="it_IT.UTF-8"
 KEYMAP="it"
