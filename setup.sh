@@ -475,7 +475,7 @@ tui_summary_screen() {
       "$C_BOLD" "$( (( EN_NETWORK && !SKIP_NETWORK )) && printf 'ATTIVO' || printf 'SALTATO' )" "$C_RESET" "$(net_summary_string)"
 
     if [[ $EUID -ne 0 ]]; then
-      printf '\n%sNota: non sei root (EUID=%d). L'''esecuzione reale richiederà: sudo bash setup.sh%s\n' \
+      printf '\n%sNota: non sei root (EUID=%d). L'\''esecuzione reale richiederà: sudo bash setup.sh%s\n' \
         "$C_YELLOW" "$EUID" "$C_RESET"
     fi
 
@@ -703,7 +703,7 @@ setup_network_netplan() {
     else
       local cidr="$3" gateway="$4" dns="$5" dns_yaml=""
       local server
-      for server in $dns; do dns_yaml+="        - $server"$'\n'; done
+      for server in $dns; do dns_yaml+="        - ${server}"$'\n'; done
       printf '      dhcp4: false\n      addresses:\n        - %s\n      routes:\n        - to: default\n          via: %s\n      nameservers:\n        addresses:\n' "$cidr" "$gateway"
       printf '%s' "$dns_yaml"
     fi
