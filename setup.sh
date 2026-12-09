@@ -651,8 +651,13 @@ setup_keyboard() {
   (( EN_KEYBOARD )) || { info "Tastiera saltata."; return; }
   info "Configuro la tastiera: $KEYMAP"
   if command -v localectl >/dev/null; then
-    localectl set-keymap "$KEYMAP" || warn "Impossibile impostare la keymap console con localectl."
-    localectl set-x11-keymap "$KEYMAP" || warn "Impossibile impostare la keymap X11 con localectl."
+    local kb_ok=0
+    if localectl set-keymap "$KEYMAP"; then kb_ok=1; else warn "Impossibile impostare la keymap console con localectl (normale in WSL/container)."; fi
+    if localectl set-x11-keymap "$KEYMAP"; then kb_ok=1; else warn "Impossibile impostare la keymap X11 con localectl."; fi
+    if (( ! kb_ok )); then
+      warn "Tastiera non configurata."
+      return 0
+    fi
   elif command -v dpkg-reconfigure >/dev/null; then
     backup_file /etc/default/keyboard
     cat > /etc/default/keyboard <<EOF
@@ -722,6 +727,10 @@ setup_network() {
     info "Modalità --yes: rete lasciata invariata."
     return
   fi
+  if [[ ! -t 0 ]]; then
+    warn "Nessun terminale interattivo: rete lasciata invariata."
+    return
+  fi
 
   echo
   info "Configurazione rete"
@@ -781,31 +790,44 @@ setup_network() {
 
 # --- Avvio ---
 
-if (( ASSUME_YES )); then
-  EN_NETWORK=0
+main() {
+  if (( ASSUME_YES )); then
+    EN_NETWORK=0
+  else
+    run_tui
+  fi
+
+  [[ $EUID -eq 0 ]] || die "Esegui come root per applicare le modifiche: sudo bash setup.sh"
+
+  mkdir -p "$(dirname "$LOG_FILE")" "$BACKUP_DIR"
+  touch "$LOG_FILE"
+  exec > >(tee -a "$LOG_FILE") 2>&1
+  LOG_REDIRECTED=1
+
+  echo
+  info "Avvio configurazione sistema"
+  info "Backup in: $BACKUP_DIR"
+
+  setup_timezone
+  setup_locale
+  setup_keyboard
+  setup_network
+
+  echo
+  ok "Setup completato."
+  info "Fuso: $TIMEZONE | Locale: $LOCALE | Tastiera: $KEYMAP"
+  info "Log: $LOG_FILE"
+  info "Backup: $BACKUP_DIR"
+  info "Per verificare: timedatectl; locale; localectl status; ip address; ip route"
+}
+
+# Con "curl ... | sudo bash" lo stdin e' la pipe che contiene lo script stesso:
+# la TUI non partirebbe e i "read" consumerebbero righe dello script.
+# In quel caso l'input viene letto dal terminale reale (/dev/tty), se disponibile.
+# Bash legge l'intero blocco if/fi prima di eseguirlo.
+if [[ ! -t 0 ]] && (: </dev/tty) 2>/dev/null; then
+  main "$@" </dev/tty
 else
-  run_tui
+  main "$@"
 fi
-
-[[ $EUID -eq 0 ]] || die "Esegui come root per applicare le modifiche: sudo bash setup.sh"
-
-mkdir -p "$(dirname "$LOG_FILE")" "$BACKUP_DIR"
-touch "$LOG_FILE"
-exec > >(tee -a "$LOG_FILE") 2>&1
-LOG_REDIRECTED=1
-
-echo
-info "Avvio configurazione sistema"
-info "Backup in: $BACKUP_DIR"
-
-setup_timezone
-setup_locale
-setup_keyboard
-setup_network
-
-echo
-ok "Setup completato."
-info "Fuso: $TIMEZONE | Locale: $LOCALE | Tastiera: $KEYMAP"
-info "Log: $LOG_FILE"
-info "Backup: $BACKUP_DIR"
-info "Per verificare: timedatectl; locale; localectl status; ip address; ip route"
+exit $?
