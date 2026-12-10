@@ -10,7 +10,7 @@ Su postmarketOS / Alpine serve prima bash:
 
 ```sh
 sudo apk add bash curl
-curl -fsSL https://easylinux.fn.deltonn.it | sudo bash
+curl -fsSL https://easylinux.fn.deltonn.it | doas bash
 ```
 
 ## Cosa configura
