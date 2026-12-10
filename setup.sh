@@ -13,7 +13,7 @@ set -Eeuo pipefail
 shopt -s extglob
 export DEBIAN_FRONTEND=noninteractive
 
-SCRIPT_VERSION="2.0.1"
+SCRIPT_VERSION="2.1.0"
 TIMEZONE="Europe/Rome"
 LOCALE="it_IT.UTF-8"
 KEYMAP="it"
@@ -225,7 +225,7 @@ valid_psk()    { local p="$1"; (( ${#p} >= 8 && ${#p} <= 63 )) || [[ "$p" =~ ^[0
 
 get_interface() {
   local iface
-  iface="$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')" || iface=""
+  iface="$(ip -4 route show default 2>/dev/null | awk '$1=="default" && !f {for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); f=1}}' || true)"
   if [[ -z "$iface" ]]; then
     iface="$(list_interfaces | grep -Ev '^(docker|br-|veth|wlan|wl)' | head -n1)" || iface=""
   fi
@@ -242,7 +242,7 @@ list_interfaces() {
 }
 
 iface_addr() {
-  ip -4 addr show dev "$1" 2>/dev/null | awk '/inet /{print $2; exit}' || true
+  ip -4 addr show dev "$1" 2>/dev/null | awk '/inet / && !f {print $2; f=1}' || true
 }
 
 networkmanager_active() {
@@ -251,7 +251,7 @@ networkmanager_active() {
 
 wifi_device() {
   networkmanager_active || return 0
-  nmcli -t -f DEVICE,TYPE device 2>/dev/null | awk -F: '$2=="wifi"{print $1; exit}' || true
+  nmcli -t -f DEVICE,TYPE device 2>/dev/null | awk -F: '$2=="wifi" && !f {print $1; f=1}' || true
 }
 
 SYS_TZ="?" SYS_LANG="?" SYS_KEYMAP="?"
@@ -280,24 +280,98 @@ read_system_info() {
   return 0
 }
 
+# Configurazione di rete attuale, letta all'avvio: fa da valore iniziale nelle procedure guidate.
+NET_MODE_KNOWN=0
+WIFI_CUR_SSID=""
+WIFI_PROFILE=""
+declare -A WIFI_SAVED=()
+
+nm_unescape() { local s="$1"; s="${s//\\:/:}"; printf '%s' "${s//\\\\/\\}"; }
+
+read_network_state() {
+  local iface con method addr="" gw="" dns="" d dns4="" line name type dev s
+  iface="$(get_interface)"
+  [[ -n "$iface" ]] && NET_IFACE="$iface"
+
+  if networkmanager_active; then
+    # Connessioni attive: profilo dell'interfaccia principale e Wi-Fi connesso
+    while IFS= read -r line; do
+      dev="${line##*:}"; line="${line%:*}"
+      type="${line##*:}"; name="$(nm_unescape "${line%:*}")"
+      if [[ -n "$iface" && "$dev" == "$iface" && -z "${con:-}" ]]; then con="$name"; fi
+      if [[ "$type" == "802-11-wireless" && -z "$WIFI_CUR_SSID" ]]; then
+        WIFI_CUR_SSID="$(nmcli -g 802-11-wireless.ssid connection show "$name" 2>/dev/null)" || WIFI_CUR_SSID=""
+        WIFI_IFACE="$dev"
+      fi
+    done < <(nmcli -t -f NAME,TYPE,DEVICE connection show --active 2>/dev/null || true)
+
+    if [[ -n "${con:-}" ]]; then
+      method="$(nmcli -g ipv4.method connection show "$con" 2>/dev/null)" || method=""
+      case "$method" in
+        manual) NET_MODE="static"; NET_MODE_KNOWN=1 ;;
+        auto)   NET_MODE="dhcp";   NET_MODE_KNOWN=1 ;;
+      esac
+    fi
+    if [[ -n "$iface" ]]; then
+      addr="$(nmcli -g IP4.ADDRESS device show "$iface" 2>/dev/null | head -n1 || true)"
+      gw="$(nmcli -g IP4.GATEWAY device show "$iface" 2>/dev/null | head -n1 || true)"
+      dns="$(nmcli -g IP4.DNS device show "$iface" 2>/dev/null | head -n1 || true)"
+      addr="${addr%% |*}"; dns="${dns//|/ }"
+    fi
+
+    # Reti Wi-Fi già salvate in NetworkManager (SSID -> nome profilo)
+    while IFS= read -r line; do
+      type="${line##*:}"; name="$(nm_unescape "${line%:*}")"
+      [[ "$type" == "802-11-wireless" ]] || continue
+      s="$(nmcli -g 802-11-wireless.ssid connection show "$name" 2>/dev/null)" || s=""
+      if [[ -n "$s" && -z "${WIFI_SAVED[$s]:-}" ]]; then WIFI_SAVED["$s"]="$name"; fi
+    done < <(nmcli -t -f NAME,TYPE connection show 2>/dev/null || true)
+  elif [[ -n "$iface" ]]; then
+    addr="$(iface_addr "$iface")"
+    gw="$(ip -4 route show default 2>/dev/null | awk '$1=="default" && !f {for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); f=1}}' || true)"
+    dns="$(awk '$1=="nameserver"{printf "%s ", $2}' /etc/resolv.conf 2>/dev/null)" || dns=""
+  fi
+
+  if [[ "$addr" == */* ]] && valid_ipv4 "${addr%/*}"; then
+    NET_IP="${addr%/*}"; NET_PREFIX="${addr#*/}"
+  fi
+  if valid_ipv4 "$gw"; then NET_GATEWAY="$gw"; fi
+  for d in $dns; do
+    if valid_ipv4 "$d"; then dns4+="${dns4:+ }$d"; fi
+  done
+  if [[ -n "$dns4" ]]; then NET_DNS="$dns4"; fi
+  return 0
+}
+
 net_summary_string() {
+  local mode="DHCP"
+  [[ "$NET_MODE" == "static" ]] && mode="statico"
   if (( SKIP_NETWORK )); then
     printf 'bloccata (--skip-network)'
+  elif (( ! EN_NETWORK )); then
+    printf 'ora: %s' "${NET_IFACE:-?}"
+    (( NET_MODE_KNOWN )) && printf ' · %s' "$mode"
+    [[ -n "$NET_IP" ]] && printf ' · %s/%s' "$NET_IP" "$NET_PREFIX"
   elif [[ "$NET_MODE" == "dhcp" ]]; then
     printf '%s · DHCP' "${NET_IFACE:-auto}"
   else
-    printf '%s · %s/%s gw %s' "${NET_IFACE:-auto}" "${NET_IP:-?}" "${NET_PREFIX:-?}" "${NET_GATEWAY:-?}"
+    printf '%s · statico · %s/%s gw %s' "${NET_IFACE:-auto}" "${NET_IP:-?}" "${NET_PREFIX:-?}" "${NET_GATEWAY:-?}"
   fi
+  return 0
 }
 
 wifi_summary_string() {
   if (( SKIP_NETWORK )); then
     printf 'bloccato (--skip-network)'
-  elif [[ -z "$WIFI_SSID" ]]; then
-    printf 'nessuna rete scelta'
+  elif (( ! EN_WIFI )); then
+    if [[ -n "$WIFI_CUR_SSID" ]]; then printf 'ora: connesso a %s' "$WIFI_CUR_SSID"
+    else printf 'ora: non connesso'; fi
+  elif [[ -n "$WIFI_PROFILE" ]]; then
+    printf '%s · rete salvata' "$WIFI_SSID"
   else
     printf '%s%s' "$WIFI_SSID" "$( (( WIFI_SECURED )) && printf ' · protetta' || printf ' · aperta')"
   fi
+  return 0
 }
 
 # =====================================================================
@@ -798,9 +872,12 @@ edit_network() {
         step=1
         ;;
       1)
-        local mcur="DHCP (automatico)"
+        local mcur="DHCP (automatico)" cur_desc=""
+        if [[ "$iface" == "$NET_IFACE" && -n "$NET_IP" ]]; then
+          cur_desc="Ora: $( (( NET_MODE_KNOWN )) && { [[ "$NET_MODE" == "static" ]] && printf 'statico ' || printf 'DHCP '; } ; true)${NET_IP}/${NET_PREFIX} gw ${NET_GATEWAY:-?} dns ${NET_DNS}."
+        fi
         [[ "$mode" == "static" ]] && mcur="Statico (manuale)"
-        if ! ui_list "Modalità IPv4 · ${iface}" "$crumb" "DHCP riceve l'indirizzo dal router. Statico richiede IP, netmask, gateway e DNS." \
+        if ! ui_list "Modalità IPv4 · ${iface}" "$crumb" "DHCP riceve l'indirizzo dal router. Statico richiede IP, netmask, gateway e DNS. ${cur_desc}" \
             "$mcur" 0 0 "DHCP (automatico)" "Statico (manuale)"; then
           step=0; continue
         fi
@@ -857,7 +934,7 @@ edit_wifi() {
     return 0
   fi
 
-  local step=0 ssid="$WIFI_SSID" psk="$WIFI_PSK" secured="$WIFI_SECURED" hidden="$WIFI_HIDDEN"
+  local step=0 ssid="${WIFI_SSID:-$WIFI_CUR_SSID}" psk="$WIFI_PSK" secured="$WIFI_SECURED" hidden="$WIFI_HIDDEN" profile="$WIFI_PROFILE" state
   local -a ssids secs labels
   local scanned=0 line s sig sec bars i cur
   local rescan="↻ Cerca di nuovo" manual="✎ Rete nascosta (inserisci il nome)…"
@@ -882,7 +959,11 @@ edit_wifi() {
             [[ "$sec" == "--" ]] && sec=""
             ssids+=("$s"); secs+=("$sec")
             ui_trunc "$s" 28
-            labels+=("$(printf '%-28s %s %3s%%  %s' "$UI_T" "$bars" "$sig" "${sec:-aperta}")")
+            state=""
+            if [[ "$s" == "$WIFI_CUR_SSID" ]]; then state="connessa"
+            elif [[ -n "${WIFI_SAVED[$s]:-}" ]]; then state="salvata"; fi
+            ui_trunc "${sec:-aperta}" 10
+            labels+=("$(printf '%-28s %s %3s%%  %-10s %s' "${s:0:28}" "$bars" "$sig" "$UI_T" "$state")")
           done < <(nmcli -t -f SIGNAL,SECURITY,SSID device wifi list ifname "$dev" --rescan yes 2>/dev/null | sort -t: -k1,1nr || true)
           scanned=1
         fi
@@ -896,10 +977,18 @@ edit_wifi() {
           [[ "$UI_RESULT" == "$ssid" ]] || psk=""
           ssid="$UI_RESULT"; hidden=1; secured=1
         else
+          if [[ "${ssids[$UI_INDEX]}" == "$WIFI_CUR_SSID" ]]; then
+            ui_message "Wi-Fi" "$crumb" "Sei già connesso a \"$WIFI_CUR_SSID\": nessuna modifica da fare."
+            EN_WIFI=0
+            return 0
+          fi
           [[ "${ssids[$UI_INDEX]}" == "$ssid" ]] || psk=""
           ssid="${ssids[$UI_INDEX]}"; hidden=0
           if [[ -n "${secs[$UI_INDEX]}" ]]; then secured=1; else secured=0; fi
         fi
+        # Rete già salvata in NetworkManager: si riusa il profilo, senza chiedere la password
+        profile="${WIFI_SAVED[$ssid]:-}"
+        if [[ -n "$profile" ]]; then psk=""; break; fi
         if (( secured )); then step=1; else psk=""; break; fi
         ;;
       1)
@@ -912,7 +1001,7 @@ edit_wifi() {
     esac
   done
 
-  WIFI_IFACE="$dev"; WIFI_SSID="$ssid"; WIFI_PSK="$psk"; WIFI_SECURED="$secured"; WIFI_HIDDEN="$hidden"
+  WIFI_IFACE="$dev"; WIFI_SSID="$ssid"; WIFI_PSK="$psk"; WIFI_SECURED="$secured"; WIFI_HIDDEN="$hidden"; WIFI_PROFILE="$profile"
   EN_WIFI=1
   return 0
 }
@@ -993,6 +1082,7 @@ run_tui() {
     return 0
   }
   read_system_info
+  read_network_state
   local cursor=0 total=7 i active
   local -a names vals ens descs
   names=("Fuso orario" "Locale" "Tastiera" "Rete IPv4" "Wi-Fi")
@@ -1176,7 +1266,7 @@ EOF
 
 setup_network_nm() {
   local iface="$1" mode="$2" cidr="$3" gateway="$4" dns="$5" con
-  con="$(nmcli -t -f NAME,DEVICE connection show --active | awk -F: -v d="$iface" '$2==d {print $1; exit}')" || con=""
+  con="$(nmcli -t -f NAME,DEVICE connection show --active 2>/dev/null | awk -F: -v d="$iface" '$2==d && !f {print $1; f=1}' || true)"
   [[ -n "$con" ]] || die "Nessuna connessione NetworkManager attiva trovata per $iface."
   info "NetworkManager: profilo '$con' su $iface"
   nmcli -f GENERAL.NAME,GENERAL.DEVICE,IP4.ADDRESS,IP4.GATEWAY,IP4.DNS device show "$iface" > "$BACKUP_DIR/network-before.txt" 2>&1 || true
@@ -1253,6 +1343,12 @@ setup_wifi() {
     return 0
   fi
   networkmanager_active || { warn "NetworkManager non attivo: Wi-Fi non configurato."; return 0; }
+  if [[ -n "$WIFI_PROFILE" ]]; then
+    info "Attivo la rete Wi-Fi salvata \"$WIFI_SSID\" (profilo \"$WIFI_PROFILE\")…"
+    if nmcli connection up id "$WIFI_PROFILE"; then ok "Connesso a \"$WIFI_SSID\"."
+    else warn "Attivazione di \"$WIFI_PROFILE\" non riuscita."; fi
+    return 0
+  fi
   local -a args=(device wifi connect "$WIFI_SSID")
   [[ -n "$WIFI_IFACE" ]] && args+=(ifname "$WIFI_IFACE")
   (( WIFI_SECURED )) && args+=(password "$WIFI_PSK")
