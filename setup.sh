@@ -5,7 +5,7 @@
 #
 # Uso:
 #   curl -fsSL https://easylinux.fn.deltonn.it | sudo bash
-#   sudo bash setup.sh [--yes] [--skip-network]
+#   sudo bash setup.sh [--skip-network]
 #
 # Su postmarketOS/Alpine serve bash:  apk add bash curl
 #
@@ -13,7 +13,8 @@ set -Eeuo pipefail
 shopt -s extglob
 export DEBIAN_FRONTEND=noninteractive
 
-SCRIPT_VERSION="2.1.0"
+SCRIPT_VERSION="3.0.0"
+ADMIN_TMP=""
 TIMEZONE="Europe/Rome"
 LOCALE="it_IT.UTF-8"
 KEYMAP="it"
@@ -41,10 +42,10 @@ WIFI_PSK=""
 WIFI_SECURED=1
 WIFI_HIDDEN=0
 
-ASSUME_YES=0
 SKIP_NETWORK=0
 LOG_FILE="/var/log/linux-setup.log"
-BACKUP_DIR="/var/backups/linux-setup/$(date +%Y%m%d-%H%M%S)"
+BACKUP_ROOT="/var/backups/linux-setup"
+BACKUP_DIR="$BACKUP_ROOT/$(date +%Y%m%d-%H%M%S)-$$"
 
 # Colori e sequenze ANSI
 C_RESET=$'\033[0m'
@@ -63,13 +64,12 @@ C_BTN=$'\033[1;30;46m'    # pulsante selezionato
 TUI_ACTIVE=0
 TUI_USED=0
 TUI_STTY=""
-LOG_REDIRECTED=0
 
 info() { printf '%s[INFO]%s %s\n' "$C_BLUE" "$C_RESET" "$*"; }
 ok()   { printf '%s[ OK ]%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
 warn() { printf '%s[WARN]%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
 err()  { printf '%s[ERR ]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; }
-die()  { cleanup_terminal; err "$*"; exit 1; }
+die()  { if [[ -t 1 ]]; then cleanup_terminal; fi; err "$*"; exit 1; }
 
 cleanup_terminal() {
   if (( TUI_ACTIVE )); then
@@ -82,12 +82,12 @@ cleanup_terminal() {
 
 on_error() {
   local rc=$? line="${BASH_LINENO[0]:-?}"
-  cleanup_terminal
+  if [[ -t 1 ]]; then cleanup_terminal; fi
   err "Errore alla riga ${line} (exit $rc). Log: $LOG_FILE"
   exit "$rc"
 }
 
-trap 'rc=$?; cleanup_terminal; exit $rc' EXIT
+trap 'rc=$?; cleanup_terminal; if [[ -n "$ADMIN_TMP" ]]; then rm -rf -- "$ADMIN_TMP"; fi; exit $rc' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap on_error ERR
@@ -96,17 +96,16 @@ usage() {
   cat <<'EOF'
 Uso: setup.sh [opzioni]
 
-  --yes, -y          Modalità non interattiva (fuso, locale, tastiera); non tocca rete e Wi-Fi
-  --skip-network     Nasconde la configurazione di rete e Wi-Fi
+  --skip-network     Blocca la configurazione IPv4 e Wi-Fi e nasconde il gestore NIC
   --help, -h         Mostra questo aiuto
 
-Senza --yes si apre l'interfaccia interattiva nel terminale.
+La configurazione richiede la conferma esplicita nella TUI.
 EOF
 }
 
 for arg in "$@"; do
   case "$arg" in
-    --yes|-y) ASSUME_YES=1 ;;
+    --yes|-y) die "--yes non è più supportato. Conferma la configurazione dal menu System setup." ;;
     --skip-network) SKIP_NETWORK=1; EN_NETWORK=0; EN_WIFI=0 ;;
     --help|-h) usage; exit 0 ;;
     *) die "Opzione non riconosciuta: $arg" ;;
@@ -145,8 +144,8 @@ pkg_install() {
 backup_file() {
   local file="$1"
   if [[ -e "$file" || -L "$file" ]]; then
-    mkdir -p "$BACKUP_DIR$(dirname "$file")"
-    cp -a "$file" "$BACKUP_DIR$file"
+    mkdir -p "$BACKUP_DIR$(dirname "$file")" || return 1
+    cp -a "$file" "$BACKUP_DIR$file" || return 1
   fi
   return 0
 }
@@ -157,6 +156,7 @@ backup_file() {
 mask_to_prefix() {
   local mask="$1" IFS=.
   local -a octets
+  [[ "$mask" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
   read -r -a octets <<< "$mask"
   [[ ${#octets[@]} -eq 4 ]] || return 1
   local prefix=0 seen_zero=0 oct bit
@@ -188,7 +188,7 @@ valid_prefix() { parse_mask_or_prefix "$1" >/dev/null; }
 valid_ipv4() {
   local ip="$1" IFS=.
   local -a octets
-  [[ "$ip" =~ ^[0-9.]+$ ]] || return 1
+  [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
   read -r -a octets <<< "$ip"
   [[ ${#octets[@]} -eq 4 ]] || return 1
   local oct
@@ -209,7 +209,7 @@ valid_dns_list() {
 
 valid_timezone() {
   local tz="$1"
-  [[ "$tz" =~ ^[A-Za-z0-9._+-]+(/[A-Za-z0-9._+-]+)*$ ]] || return 1
+  [[ "$tz" =~ ^[A-Za-z0-9_+-][A-Za-z0-9._+-]*(/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)*$ ]] || return 1
   if [[ -d /usr/share/zoneinfo ]]; then
     [[ -f "/usr/share/zoneinfo/$tz" ]]
   fi
@@ -217,7 +217,7 @@ valid_timezone() {
 
 valid_locale() { [[ "$1" =~ ^[a-z]{2,3}(_[A-Z]{2})?(\.[A-Za-z0-9-]+)?(@[A-Za-z0-9._-]+)?$ ]]; }
 valid_keymap() { [[ "$1" =~ ^[a-zA-Z0-9_-]+(\+[a-zA-Z0-9_-]+)*$ ]]; }
-valid_iface()  { [[ "$1" =~ ^[A-Za-z0-9_.:@-]{1,15}$ ]]; }
+valid_iface()  { [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9_.:@-]{0,14}$ ]]; }
 valid_ssid()   { local s="$1"; (( ${#s} >= 1 && ${#s} <= 32 )); }
 valid_psk()    { local p="$1"; (( ${#p} >= 8 && ${#p} <= 63 )) || [[ "$p" =~ ^[0-9A-Fa-f]{64}$ ]]; }
 
@@ -423,7 +423,7 @@ ui_rep() {
 
 # Tronca un testo semplice -> UI_T
 ui_trunc() {
-  local s="$1" n="$2"
+  local s="${1//[[:cntrl:]]/ }" n="$2"
   if (( ${#s} > n )); then
     if (( n > 1 )); then UI_T="${s:0:n-1}…"; else UI_T="${s:0:n}"; fi
   else
@@ -542,6 +542,7 @@ read_key() {
     $'\t') KEY=TAB ;;
     " ") KEY=SPACE ;;
     $'\025') KEY=CLEAR ;; # Ctrl+U
+    [[:cntrl:]]) KEY=NONE ;;
     *) KEY=CHAR; KEY_CHAR="$k" ;;
   esac
   return 0
@@ -740,15 +741,6 @@ ui_message() {
 ui_wait() {
   ui_size
   ui_draw "$1" "$2" "" "Attendere…" "" "  ${C_CYAN}⟳${C_RESET} $3"
-}
-
-ui_quit() {
-  if ui_confirm "Uscire?" "Esci senza applicare nessuna modifica al sistema?"; then
-    cleanup_terminal
-    info "Uscita: nessuna modifica applicata."
-    exit 0
-  fi
-  return 0
 }
 
 # Lista di valori + inserimento manuale (fuso, locale, tastiera).
@@ -1069,20 +1061,20 @@ run_tui_enter() {
     2) edit_keyboard ;;
     3) edit_network ;;
     4) edit_wifi ;;
-    5) if tui_summary_screen; then return 0; fi ;;
-    6) ui_quit ;;
+    5) if tui_summary_screen && ui_confirm "System setup" "Applicare adesso i moduli selezionati nel riepilogo?"; then return 0; fi ;;
   esac
   return 1
 }
 
-# Menu principale
-run_tui() {
-  tui_init || {
-    warn "Terminale non interattivo rilevato: applico fuso, locale e tastiera predefiniti."
-    return 0
-  }
+# La bozza è locale a questa apertura del menu. Tornare indietro la scarta.
+edit_system_setup() {
+  local TIMEZONE="$TIMEZONE" LOCALE="$LOCALE" KEYMAP="$KEYMAP"
+  local EN_TIMEZONE=1 EN_LOCALE=1 EN_KEYBOARD=1 EN_NETWORK=0 EN_WIFI=0
+  local NET_IFACE="" NET_MODE=dhcp NET_IP="" NET_PREFIX="" NET_GATEWAY="" NET_DNS="$NET_DNS" NET_MODE_KNOWN=0
+  local WIFI_IFACE="" WIFI_SSID="" WIFI_PSK="" WIFI_SECURED=1 WIFI_HIDDEN=0 WIFI_CUR_SSID="" WIFI_PROFILE=""
+  local -A WIFI_SAVED=()
   read_system_info
-  read_network_state
+  if (( ! SKIP_NETWORK )); then read_network_state; fi
   local cursor=0 total=7 i active
   local -a names vals ens descs
   names=("Fuso orario" "Locale" "Tastiera" "Rete IPv4" "Wi-Fi")
@@ -1093,7 +1085,7 @@ run_tui() {
     "Indirizzo IPv4 via NetworkManager o Netplan: DHCP o statico. Può interrompere la connessione."
     "Connessione a una rete Wi-Fi tramite NetworkManager, con ricerca delle reti vicine."
     "Mostra il riepilogo; da lì confermi e applichi."
-    "Chiude senza modificare nulla."
+    "Torna al menu principale e scarta la bozza."
   )
   while true; do
     ui_size
@@ -1117,13 +1109,13 @@ run_tui() {
       fi
     done
     body+=("")
-    if (( cursor == 5 )); then ui_padr " ▶ Avvia: riepilogo e applica…" "$UI_IN"; body+=("${C_SEL}${UI_T}${C_RESET}")
-    else body+=("   ${C_CYAN}${C_BOLD}Avvia: riepilogo e applica…${C_RESET}"); fi
-    if (( cursor == 6 )); then ui_padr " ▶ Esci senza modifiche" "$UI_IN"; body+=("${C_SEL}${UI_T}${C_RESET}")
-    else body+=("   ${C_DIM}Esci senza modifiche${C_RESET}"); fi
+    if (( cursor == 5 )); then ui_padr " ▶ Riepilogo e applica…" "$UI_IN"; body+=("${C_SEL}${UI_T}${C_RESET}")
+    else body+=("   ${C_CYAN}Riepilogo e applica…${C_RESET}"); fi
+    if (( cursor == 6 )); then ui_padr " ▶ Indietro · scarta bozza" "$UI_IN"; body+=("${C_SEL}${UI_T}${C_RESET}")
+    else body+=("   ${C_DIM}Indietro · scarta bozza${C_RESET}"); fi
 
-    ui_draw "Configurazione" "Menu · ${active} $( (( active == 1 )) && printf "modulo attivo" || printf "moduli attivi")" "${descs[$cursor]}" \
-      "↑↓ sposta · Spazio attiva · Invio/→ modifica · 1-7 vai · a tutti · n nessuno · q esci" "${body[@]}"
+    ui_draw "System setup" "Menu › System setup · ${active} moduli selezionati" "${descs[$cursor]}" \
+      "↑↓ sposta · Spazio attiva · Invio modifica · Esc torna al menu" "${body[@]}"
     read_key
     case "$KEY" in
       UP) cursor=$(( (cursor - 1 + total) % total )) ;;
@@ -1144,18 +1136,20 @@ run_tui() {
              fi ;;
         esac
         ;;
-      ENTER|RIGHT) if run_tui_enter "$cursor"; then cleanup_terminal; return 0; fi ;;
-      ESC) ui_quit ;;
+      ENTER|RIGHT) if (( cursor == 6 )); then return 0; fi
+        if run_tui_enter "$cursor"; then apply_system_setup; return 0; fi ;;
+      ESC|LEFT|BACKSPACE) return 0 ;;
       EOF) cleanup_terminal; die "Input del terminale chiuso." ;;
       CHAR)
         case "$KEY_CHAR" in
           k) cursor=$(( (cursor - 1 + total) % total )) ;;
           j) cursor=$(( (cursor + 1) % total )) ;;
-          l|e) if run_tui_enter "$cursor"; then cleanup_terminal; return 0; fi ;;
+          l|e) if (( cursor == 6 )); then return 0; fi
+            if run_tui_enter "$cursor"; then apply_system_setup; return 0; fi ;;
           [1-7]) cursor=$(( KEY_CHAR - 1 )) ;;
           a|A) EN_TIMEZONE=1; EN_LOCALE=1; EN_KEYBOARD=1 ;;
           n|N) EN_TIMEZONE=0; EN_LOCALE=0; EN_KEYBOARD=0; EN_NETWORK=0; EN_WIFI=0 ;;
-          q|Q) ui_quit ;;
+          q|Q) return 0 ;;
         esac
         ;;
     esac
@@ -1287,8 +1281,10 @@ setup_network_netplan() {
     renderer="NetworkManager"
   fi
   mkdir -p "$BACKUP_DIR/etc/netplan"
-  cp -a /etc/netplan/. "$BACKUP_DIR/etc/netplan/" 2>/dev/null || true
-  backup_file "$file"
+  cp -a /etc/netplan/. "$BACKUP_DIR/etc/netplan/"
+  [[ ! -L "$file" && ( ! -e "$file" || -f "$file" ) ]] || die "File Netplan gestito non regolare: $file"
+  local candidate answer="$ADMIN_TMP/netplan-try" rc=0
+  candidate=$(mktemp /etc/netplan/.linux-setup.XXXXXXXX)
 
   {
     printf 'network:\n  version: 2\n  renderer: %s\n  ethernets:\n    %s:\n' "$renderer" "$iface"
@@ -1299,11 +1295,20 @@ setup_network_netplan() {
       printf '      dhcp4: false\n      addresses:\n        - %s\n      routes:\n        - to: default\n          via: %s\n      nameservers:\n        addresses:\n' "$cidr" "$gateway"
       for server in $dns; do printf '        - %s\n' "$server"; done
     fi
-  } > "$file"
-  chmod 600 "$file"
-  netplan generate
-  info "Applico Netplan in modalità try (rollback automatico se non confermi)."
-  netplan try --timeout 120
+  } > "$candidate"
+  mv -f "$candidate" "$file"
+  info "Netplan richiede conferma entro 120 secondi."
+  # Alcune versioni restituiscono zero anche dopo un rollback riuscito.
+  cleanup_terminal >/dev/tty
+  LC_ALL=C netplan try --timeout 120 </dev/tty 2>&1 | tee "$answer" >/dev/tty || rc=$?
+  tui_init </dev/tty >/dev/tty || return 1
+  if (( rc != 0 )) || ! grep -Fxq 'Configuration accepted.' "$answer"; then
+    if [[ -f "$BACKUP_DIR$file" ]]; then cp -p "$BACKUP_DIR$file" "$file"
+    else rm -- "$file"; fi
+    netplan generate
+    err "Configurazione Netplan non confermata. Ripristinato il file precedente."
+    return 1
+  fi
   ok "Configurazione Netplan applicata e confermata."
 }
 
@@ -1316,6 +1321,7 @@ setup_network() {
   fi
   local iface="${NET_IFACE:-$(get_interface)}" cidr=""
   [[ -n "$iface" ]] || { warn "Nessuna interfaccia di rete individuata."; return 0; }
+  valid_iface "$iface" || die "Nome interfaccia non valido."
   info "Configuro la rete su $iface ($NET_MODE)"
   if [[ "$NET_MODE" == "static" ]]; then
     valid_ipv4 "$NET_IP" || die "Indirizzo IPv4 non valido."
@@ -1363,47 +1369,523 @@ setup_wifi() {
   return 0
 }
 
+# Gestori interattivi. I comandi ricevono sempre argomenti distinti.
+admin_notice() { ui_message "$section" "Menu › $section" "$1"; }
+admin_choose() { local hint="$1"; shift; ui_list "$section" "Menu › $section" "$hint" "" 0 0 "$@"; }
+admin_field() { ui_input "$section" "Menu › $section" "$1" "${3:-}" "$2" "Valore non valido."; }
+
+admin_workspace() {
+  if [[ -z "$ADMIN_TMP" ]]; then
+    ADMIN_TMP=$(mktemp -d /tmp/linux-setup.XXXXXXXX) || { admin_notice "Impossibile creare i file temporanei."; return 1; }
+  fi
+}
+
+# Risultati paginati su disco, anche per alberi di directory o registri estesi.
+admin_report() {
+  local caption="$1" rc="$2" page=0 count offset
+  local -a rows
+  ui_size
+  if ! sed $'s/\033\\[[0-9;]*m//g' "$ADMIN_TMP/output" | LC_ALL=C tr -d '\000-\010\013-\037\177' |
+       expand -t 4 | fold -s -w "$UI_IN" > "$ADMIN_TMP/pages"; then
+    admin_notice "Impossibile visualizzare il risultato (codice comando $rc)."
+    return 1
+  fi
+  count=$(awk 'END {print NR}' "$ADMIN_TMP/pages")
+  while true; do
+    ui_size
+    (( page < count )) || page=$(( count > UI_ROWS ? count - UI_ROWS : 0 ))
+    offset=$((page+1))
+    mapfile -t rows < <(sed -n "${offset},$((page+UI_ROWS))p;$((page+UI_ROWS))q" "$ADMIN_TMP/pages")
+    (( ${#rows[@]} )) || rows=("Il comando non ha prodotto messaggi.")
+    ui_draw "$caption" "$section · righe $offset–$((page+${#rows[@]})) di $count" "" "↑↓ scorri · PgSu/PgGiù pagina · Invio/Esc chiudi" "${rows[@]}"
+    read_key
+    case "$KEY" in
+      UP) (( page > 0 )) && page=$((page-1)) ;;
+      DOWN) (( page+UI_ROWS < count )) && page=$((page+1)) ;;
+      PGUP) page=$((page > UI_ROWS ? page-UI_ROWS : 0)) ;;
+      PGDN) (( page+UI_ROWS < count )) && page=$((page+UI_ROWS)) ;;
+      HOME) page=0 ;;
+      END) page=$((count > UI_ROWS ? count-UI_ROWS : 0)) ;;
+      ENTER|ESC|LEFT|BACKSPACE|EOF) return 0 ;;
+      CHAR) [[ "$KEY_CHAR" == q ]] && return 0 ;;
+    esac
+  done
+}
+
+admin_run() {
+  local caption="$1" rc=0
+  shift
+  admin_workspace || return 1
+  ui_wait "$section" "Gestione sistema" "$caption"
+  "$@" </dev/null > "$ADMIN_TMP/output" 2>&1 || rc=$?
+  [[ -s "$ADMIN_TMP/output" ]] || printf '%s\n' "Comando completato senza messaggi." > "$ADMIN_TMP/output"
+  if (( rc )); then caption="Errore $rc · $caption"; else caption="OK · $caption"; fi
+  admin_report "$caption" "$rc" || return 1
+  return "$rc"
+}
+
+admin_change() {
+  local prompt="$1"; shift
+  if (( EUID != 0 )); then
+    admin_notice "Per questa operazione avvia setup.sh con sudo o doas."
+    return 1
+  fi
+  ui_confirm "$section" "$prompt" || return 1
+  admin_run "Esito operazione" "$@"
+}
+
+valid_pkg() { [[ "$1" =~ ^[a-z0-9][a-z0-9.+_-]*$ ]]; }
+valid_port() { [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$1 <= 65535 )); }
+valid_dir() { [[ "$1" == /* && -d "$1" && "$1" != *[[:cntrl:]]* ]]; }
+valid_user() { [[ "$1" =~ ^[a-z_][a-z0-9_-]{0,30}$ ]]; }
+valid_alias() { [[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}$ ]]; }
+valid_usb_id() { [[ "$1" =~ ^[0-9a-fA-F]{4}$ ]]; }
+valid_serial() { [[ -z "$1" || "$1" =~ ^[a-zA-Z0-9._:-]{1,120}$ ]]; }
+
+pkg_transaction() {
+  local op="$1" pkg="${2:-}" reason="$3"
+  local -a args=("$op") apply preview
+  if [[ -n "$pkg" ]]; then
+    valid_pkg "$pkg" || { admin_notice "Nome pacchetto non valido."; return 1; }
+    if [[ "$DISTRO_FAMILY" == debian ]]; then
+      # apt-get può interpretare nomi sconosciuti con punti come regex.
+      if ! apt-cache pkgnames "$pkg" | grep -Fx -- "$pkg" >/dev/null; then
+        admin_notice "Pacchetto '$pkg' assente dagli indici APT. Aggiorna gli indici e riprova."
+        return 1
+      fi
+    fi
+    args+=("$pkg")
+  fi
+  if [[ "$DISTRO_FAMILY" == debian ]]; then
+    apply=(apt-get -y); preview=(apt-get -s)
+    if [[ "$op" == install || "$op" == upgrade ]]; then apply+=(--no-remove); preview+=(--no-remove); fi
+  else
+    apply=(apk); preview=(apk --simulate)
+    case "$op" in install) args[0]=add ;; remove) args[0]=del ;; esac
+  fi
+  admin_run "Anteprima · ${args[*]}" "${preview[@]}" "${args[@]}" || return 1
+  admin_change "$reason Eseguire ${args[*]}?" "${apply[@]}" "${args[@]}"
+}
+
+admin_packages() {
+  local action="$1" backend=apt-get op
+  [[ "$DISTRO_FAMILY" == alpine ]] && backend=apk
+  case "$action" in
+    0) admin_change "Scaricare gli indici dei repository configurati?" "$backend" update ;;
+    1) pkg_transaction upgrade "" "Aggiornare i pacchetti secondo l’anteprima?" ;;
+    2|3)
+      if (( action == 2 )); then op=install; else op=remove; fi
+      admin_field "Nome esatto del pacchetto da gestire." valid_pkg || return
+      pkg_transaction "$op" "$UI_RESULT" "Verifica le dipendenze nell’anteprima."
+      ;;
+    4)
+      if [[ "$backend" == apk ]]; then
+        admin_change "Eliminare i pacchetti obsoleti dalla cache locale APK?" apk cache clean
+      else
+        admin_change "Eliminare gli archivi .deb scaricati nella cache APT?" apt-get clean
+      fi ;;
+    5) pkg_transaction autoremove "" "Rimuovere le dipendenze inutilizzate elencate nell’anteprima?" ;;
+  esac
+}
+
+service_action() {
+  local unit="$1" op="$2"
+  local -a cmd
+  if has_systemd && command -v systemctl >/dev/null; then
+    cmd=(systemctl --no-pager "$op" "$unit")
+  elif command -v rc-service >/dev/null; then
+    cmd=(rc-service "$unit" "$op")
+  else
+    admin_notice "Gestione servizi non disponibile. È richiesto systemd attivo oppure OpenRC."
+    return 1
+  fi
+  admin_change "Eseguire $op sul servizio $unit? Le attività che lo utilizzano possono interrompersi." "${cmd[@]}"
+}
+
+admin_docker() {
+  local pkg=docker.io container op entries
+  local -a containers docker_cmd=(docker --host unix:///var/run/docker.sock)
+  [[ "$DISTRO_FAMILY" == alpine ]] && pkg=docker
+  case "$1" in
+    0) pkg_transaction install "$pkg" "Installare Docker dai repository di sistema?" ;;
+    1) pkg_transaction remove "$pkg" "Disinstallare il pacchetto Docker della distribuzione? I container in esecuzione possono fermarsi. I volumi non vengono eliminati." ;;
+    2) service_action docker start ;;
+    3) service_action docker stop ;;
+    4) admin_run "Container locali" "${docker_cmd[@]}" ps -a ;;
+    5|6)
+      if [[ "$1" == 5 ]]; then op=start; else op=stop; fi
+      if ! entries=$("${docker_cmd[@]}" ps -a --no-trunc --format '{{.ID}} {{.Names}} {{.State}}' 2>&1); then
+        admin_notice "Impossibile interrogare Docker. Controlla installazione, servizio e accesso al socket locale."; return 1
+      fi
+      if [[ -z "$entries" ]]; then admin_notice "Nessun container presente."; return 0; fi
+      mapfile -t containers <<< "$entries"
+      admin_choose "Seleziona il container locale." "${containers[@]}" || return
+      container=${UI_RESULT%% *}
+      [[ "$container" =~ ^[0-9a-f]{64}$ ]] || { admin_notice "ID container non valido."; return 1; }
+      admin_change "Eseguire $op sul container ${UI_RESULT#* }?" "${docker_cmd[@]}" "$op" "$container"
+      ;;
+  esac
+}
+
+storage_sizes() { du -x -k -d 1 "$1" | sort -nr; }
+admin_storage() {
+  case "$1" in
+    0) admin_run "Filesystem montati" df -h ;;
+    1) admin_run "Utilizzo inode" df -i ;;
+    2)
+      admin_field "Directory assoluta da analizzare sullo stesso filesystem. Dimensioni in KiB." valid_dir /var || return
+      admin_run "Utilizzo per directory (KiB)" storage_sizes "$UI_RESULT"
+      ;;
+  esac
+}
+
+# Gli alias vivono in /dev/linux-setup e non sostituiscono nomi di device.
+USB_RULE_DIR=/etc/udev/rules.d
+USB_MARKER='# linuxCmdSimplifier: alias USB'
+
+usb_inventory() {
+  local dev vendor product serial
+  printf 'Percorso USB    VID:PID     Numero di serie\n'
+  for dev in /sys/bus/usb/devices/*; do
+    [[ -r "$dev/idVendor" && -r "$dev/idProduct" ]] || continue
+    read -r vendor < "$dev/idVendor" || continue
+    read -r product < "$dev/idProduct" || continue
+    serial=""
+    if [[ -r "$dev/serial" ]]; then read -r serial < "$dev/serial" || :; fi
+    printf '%-15s %s:%s   %s\n' "${dev##*/}" "$vendor" "$product" "${serial:--}"
+  done
+}
+
+usb_owned() {
+  local header
+  [[ -f "$1" && ! -L "$1" ]] && IFS= read -r header < "$1" && [[ "$header" == "$USB_MARKER" ]]
+}
+
+usb_write() (
+  local file="$1" rule="$2" tmp
+  mkdir -p "$USB_RULE_DIR" || return 1
+  tmp=$(mktemp "$USB_RULE_DIR/.linux-setup.XXXXXXXX") || return 1
+  trap 'rm -f -- "$tmp"' EXIT
+  printf '%s\n%s\n' "$USB_MARKER" "$rule" > "$tmp" && chmod 644 "$tmp" || return 1
+  ln -T "$tmp" "$file" || { echo "Alias già presente o file non scrivibile."; return 1; }
+  if ! udevadm control --reload-rules; then
+    rm -- "$file" || return 1
+    udevadm control --reload-rules || :
+    echo "Ricarica fallita. Nuova regola rimossa dal disco."; return 1
+  fi
+  echo "Regola creata. Ricollega il dispositivo per applicarla."
+)
+
+usb_delete() {
+  local file="$1" saved
+  usb_owned "$file" || { echo "Regola assente o non gestita."; return 1; }
+  mkdir -p "$BACKUP_DIR" || return 1
+  saved=$(mktemp "$BACKUP_DIR/${file##*/}.XXXXXXXX") || return 1
+  cp -p "$file" "$saved" && rm -- "$file" || return 1
+  if ! udevadm control --reload-rules; then
+    if (set -o noclobber; cat "$saved" > "$file"); then
+      udevadm control --reload-rules || :
+    fi
+    echo "Ricarica fallita. Copia della regola in $saved"; return 1
+  fi
+  echo "Regola rimossa. Backup in $saved. Ricollega il dispositivo."
+}
+
+admin_usb() {
+  local file alias_name vendor product serial rule prefix type
+  local -a aliases=()
+  case "$1" in
+    0) admin_run "Dispositivi USB rilevati" usb_inventory ;;
+    1|3)
+      for file in "$USB_RULE_DIR"/80-linux-setup-*.rules; do
+        usb_owned "$file" || continue
+        alias_name=${file##*/80-linux-setup-}; alias_name=${alias_name%.rules}
+        valid_alias "$alias_name" && aliases+=("$alias_name")
+      done
+      if (( ! ${#aliases[@]} )); then admin_notice "Nessuna regola creata da questo gestore."; return 0; fi
+      admin_choose "Seleziona un alias." "${aliases[@]}" || return
+      file="$USB_RULE_DIR/80-linux-setup-$UI_RESULT.rules"
+      if [[ "$1" == 1 ]]; then admin_run "Regola per $UI_RESULT" cat "$file"
+      else admin_change "Rimuovere l’alias /dev/linux-setup/$UI_RESULT e ricaricare udev?" usb_delete "$file"; fi
+      ;;
+    2)
+      if ! command -v udevadm >/dev/null; then admin_notice "È richiesto udev attivo con udevadm."; return 1; fi
+      admin_choose "Quale nodo deve ricevere l’alias?" "Porta seriale USB (tty)" "Dispositivo USB (anche USB/IP)" || return
+      type=$UI_INDEX
+      admin_field "Vendor ID USB, quattro cifre esadecimali." valid_usb_id || return; vendor=${UI_RESULT,,}
+      admin_field "Product ID USB, quattro cifre esadecimali." valid_usb_id || return; product=${UI_RESULT,,}
+      admin_field "Numero di serie. Se vuoto, anche dispositivi identici corrisponderanno." valid_serial || return; serial=$UI_RESULT
+      admin_field "Nome dell’alias sotto /dev/linux-setup/ (lettere, cifre, trattino o underscore)." valid_alias || return; alias_name=$UI_RESULT
+      if (( type == 0 )); then rule='SUBSYSTEM=="tty"'; prefix=ATTRS
+      else rule='SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device"'; prefix=ATTR; fi
+      rule+=", ${prefix}{idVendor}==\"$vendor\", ${prefix}{idProduct}==\"$product\""
+      if [[ -n "$serial" ]]; then rule+=", ${prefix}{serial}==\"$serial\""; fi
+      rule+=", SYMLINK+=\"linux-setup/$alias_name\""
+      admin_change "Creare /dev/linux-setup/$alias_name per $vendor:$product (seriale ${serial:-qualsiasi}) e ricaricare le regole?" usb_write "$USB_RULE_DIR/80-linux-setup-$alias_name.rules" "$rule"
+      ;;
+  esac
+}
+
+admin_firewall() {
+  local action="$1" op port proto target verb
+  local -a args=()
+  if [[ "$section" == UFW ]]; then
+    case "$action" in
+      0) admin_run "Stato e regole UFW" ufw status numbered; return ;;
+      1) admin_change "Abilitare UFW anche all’avvio? Verifica prima la regola per la porta SSH. Una sessione remota può interrompersi." ufw --force enable; return ;;
+      2) admin_change "Disattivare UFW e la sua protezione all’avvio?" ufw --force disable; return ;;
+    esac
+  elif (( action == 0 )); then
+    admin_run "Regole IPv4 · tabella filter" iptables -w 5 -S
+    return
+  fi
+  admin_field "Porta di destinazione in ingresso (1–65535)." valid_port || return
+  port=$UI_RESULT
+  admin_choose "Protocollo di trasporto." tcp udp || return
+  proto=$UI_RESULT
+  if [[ "$section" == UFW ]]; then
+    admin_choose "Tipo di regola in ingresso per $port/$proto." allow deny || return
+    target=$UI_RESULT
+    if (( action == 4 )); then args+=(delete); fi
+    args+=("$target" in "$port/$proto")
+    admin_change "Applicare ufw ${args[*]}? La modifica può influire sull’accesso remoto." ufw --force "${args[@]}"
+  else
+    admin_choose "Azione sul traffico IPv4 verso $port/$proto." ACCEPT DROP || return
+    target=$UI_RESULT
+    if (( action == 1 )); then op=-A; verb="Aggiungere in fondo a"; else op=-D; verb="Rimuovere da"; fi
+    admin_change "$verb INPUT la regola TCP/UDP $proto porta $port, azione $target? La modifica è temporanea e può influire sull’accesso remoto." firewall_rule "$op" "$proto" "$port" "$target"
+  fi
+}
+
+firewall_rule() {
+  local op="$1" rc state
+  local -a match=(-p "$2" --dport "$3" -m comment --comment linuxCmdSimplifier -j "$4")
+  if command -v ufw >/dev/null; then
+    state=$(LC_ALL=C ufw status) || { echo "Impossibile verificare lo stato di UFW."; return 1; }
+    if [[ "$state" != "Status: inactive"* ]]; then echo "Gestisci le regole dalla voce UFW mentre UFW è attivo."; return 1; fi
+  fi
+  if [[ "$op" == -A ]]; then
+    if iptables -w 5 -C INPUT "${match[@]}"; then echo "Regola già presente."; return 0
+    else rc=$?; (( rc == 1 )) || return "$rc"; fi
+  fi
+  iptables -w 5 "$op" INPUT "${match[@]}"
+}
+
+account_list() {
+  awk -F: '{printf "%-22s %6s   %s\n", $1, $3, $6}' /etc/passwd
+}
+
+manageable_users() {
+  local min
+  min=$(awk '$1=="UID_MIN" {print $2; exit}' /etc/login.defs 2>/dev/null) || min=""
+  [[ "$min" =~ ^[0-9]+$ ]] || min=1000
+  awk -F: -v min="$min" -v sudo_user="${SUDO_USER:-}" -v doas_user="${DOAS_USER:-}" -v login_user="$(logname 2>/dev/null || true)" \
+    '$3 >= min && $3 > 0 && $3 < 65534 && $1 != sudo_user && $1 != doas_user && $1 != login_user {print $1}' /etc/passwd
+}
+
+account_delete() {
+  local name="$1"
+  manageable_users | grep -Fx -- "$name" >/dev/null || { echo "Account protetto o assente."; return 1; }
+  if [[ "$DISTRO_FAMILY" == alpine ]]; then deluser "$name"; else userdel "$name"; fi
+}
+
+valid_password() { (( ${#1} >= 8 && ${#1} <= 256 )) && [[ "$1" != *[[:cntrl:]]* ]]; }
+
+account_set_password() {
+  manageable_users | grep -Fx -- "$1" >/dev/null || { echo "Account protetto o assente."; return 1; }
+  printf '%s:%s\n' "$1" "$new_password" | chpasswd
+}
+
+account_password_dialog() {
+  local name="$1" new_password=""
+  if (( EUID != 0 )); then admin_notice "Per cambiare la password avvia setup.sh con sudo o doas."; return 1; fi
+  ui_input "Password di $name" "Menu › Utenti" "Inserisci la nuova password (8–256 caratteri)." "" valid_password "Password non valida." 1 || return
+  new_password=$UI_RESULT; UI_RESULT=""
+  ui_input "Conferma password" "Menu › Utenti" "Ripeti la password per $name." "" valid_password "Password non valida." 1 || return
+  if [[ "$UI_RESULT" != "$new_password" ]]; then UI_RESULT=""; admin_notice "Le password non coincidono."; return 1; fi
+  UI_RESULT=""
+  admin_change "Impostare la nuova password per $name?" account_set_password "$name"
+}
+
+admin_users() {
+  local name
+  local -a users
+  case "$1" in
+    0) admin_run "Utenti locali · UID e home" account_list ;;
+    1)
+      admin_field "Nome del nuovo account locale. Viene creata la home con password inizialmente bloccata." valid_user || return
+      name=$UI_RESULT
+      if [[ "$DISTRO_FAMILY" == alpine ]]; then admin_change "Creare l’utente $name?" adduser -D "$name"
+      else admin_change "Creare l’utente $name?" useradd -m "$name"; fi ;;
+    2|3|4)
+      mapfile -t users < <(manageable_users)
+      if (( ! ${#users[@]} )); then admin_notice "Nessun account ordinario selezionabile."; return 0; fi
+      admin_choose "Seleziona un account locale ordinario." "${users[@]}" || return
+      name=$UI_RESULT
+      valid_user "$name" || { admin_notice "Nome utente non supportato."; return 1; }
+      if [[ "$1" == 2 ]]; then admin_run "Gruppi di $name" id "$name"
+      elif [[ "$1" == 4 ]]; then account_password_dialog "$name"
+      else admin_change "Eliminare l’account $name conservando la home?" account_delete "$name"; fi ;;
+  esac
+}
+
+admin_nic() {
+  local dev op
+  local -a nics=()
+  case "$1" in
+    0) admin_run "Indirizzi delle interfacce" ip addr show ;;
+    1) admin_run "Rotte IPv4" ip -4 route show ;;
+    2|3)
+      for dev in /sys/class/net/*; do
+        [[ -e "$dev" && "${dev##*/}" != lo ]] && nics+=("${dev##*/}")
+      done
+      if (( ! ${#nics[@]} )); then admin_notice "Nessuna scheda di rete disponibile."; return 0; fi
+      admin_choose "Scegli l’interfaccia da modificare." "${nics[@]}" || return
+      dev=$UI_RESULT
+      if [[ "$1" == 2 ]]; then op=up; else op=down; fi
+      admin_change "Impostare $dev $op? È una modifica immediata e può interrompere la connessione, anche SSH." ip link set dev "$dev" "$op" ;;
+  esac
+}
+
+valid_jail() { [[ "$1" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,80}$ ]]; }
+admin_fail2ban() {
+  local jail ip op
+  case "$1" in
+    0) admin_run "Stato e jail attive" fail2ban-client status ;;
+    1|2|3)
+      admin_field "Nome di una jail attiva, come indicato nella schermata Stato." valid_jail || return
+      jail=$UI_RESULT
+      if [[ "$1" == 1 ]]; then admin_run "Stato jail $jail" fail2ban-client status "$jail"; return; fi
+      admin_field "Indirizzo IPv4 da gestire nella jail $jail." valid_ipv4 || return
+      ip=$UI_RESULT
+      if [[ "$1" == 2 ]]; then op=banip; else op=unbanip; fi
+      admin_change "Eseguire $op su $ip nella jail $jail?" fail2ban-client set "$jail" "$op" "$ip"
+      ;;
+    4) service_action fail2ban start ;;
+    5) service_action fail2ban stop ;;
+  esac
+}
+
+admin_section() {
+  local section="$1" handler hint="Le modifiche richiedono conferma." last=""
+  local -a actions
+  case "$section" in
+    Pacchetti)
+      handler=admin_packages
+      actions=("Aggiorna indici" "Aggiorna pacchetti installati" "Installa pacchetto" "Disinstalla pacchetto" "Pulisci cache")
+      if [[ "$DISTRO_FAMILY" == debian ]]; then actions+=("Rimuovi dipendenze inutilizzate"); fi ;;
+    Docker)
+      handler=admin_docker
+      actions=("Installa Docker" "Disinstalla Docker" "Avvia servizio" "Ferma servizio" "Elenca container" "Avvia container" "Ferma container") ;;
+    "USB e regole udev")
+      handler=admin_usb
+      actions=("Dispositivi e identificatori" "Visualizza regola" "Crea alias persistente" "Rimuovi alias") ;;
+    Archiviazione)
+      handler=admin_storage; hint="Analisi in sola lettura."
+      actions=("Spazio per filesystem" "Utilizzo inode" "Dimensioni per directory") ;;
+    UFW)
+      handler=admin_firewall
+      actions=("Stato e regole" "Abilita firewall" "Disabilita firewall" "Aggiungi regola" "Elimina regola") ;;
+    "iptables IPv4")
+      handler=admin_firewall; hint="Tabella filter. Le regole create qui sono temporanee e identificate da un commento."
+      actions=("Visualizza regole" "Aggiungi regola INPUT" "Elimina regola INPUT gestita") ;;
+    Utenti)
+      handler=admin_users
+      actions=("Elenca utenti" "Crea account" "Visualizza gruppi" "Elimina account" "Imposta password") ;;
+    "Schede di rete")
+      handler=admin_nic; hint="Stato e collegamento immediato. Configura IPv4 e Wi-Fi da System setup."
+      actions=("Interfacce e indirizzi" "Tabella di routing" "Attiva interfaccia" "Disattiva interfaccia") ;;
+    Fail2ban)
+      handler=admin_fail2ban
+      actions=("Stato e jail attive" "Dettagli jail" "Blocca IPv4" "Sblocca IPv4" "Avvia servizio" "Ferma servizio") ;;
+    *) return 1 ;;
+  esac
+  while ui_list "$section" "Menu › $section" "$hint" "$last" 0 0 "${actions[@]}"; do
+    last=$UI_RESULT
+    "$handler" "$UI_INDEX" || :
+  done
+  return 0
+}
+
+run_tui() {
+  tui_init || die "Apri un terminale interattivo per usare la TUI."
+  local last="" item
+  local -a sections=("System setup" "Pacchetti" "Docker" "USB e regole udev" "Archiviazione" "UFW" "iptables IPv4" "Utenti")
+  if (( ! SKIP_NETWORK )); then sections+=("Schede di rete"); fi
+  sections+=("Fail2ban" "Esci")
+  while ui_list "Menu principale" "linuxCmdSimplifier" "Scegli un gestore. System setup applica solo dopo la conferma del riepilogo." "$last" 0 0 "${sections[@]}"; do
+    item=$UI_RESULT; last=$item
+    case "$item" in
+      "System setup") edit_system_setup ;;
+      Esci) break ;;
+      *) admin_section "$item" ;;
+    esac
+  done
+  cleanup_terminal
+}
+
 # --- Avvio ---
 
-main() {
-  if (( ASSUME_YES )); then
-    EN_NETWORK=0
-    EN_WIFI=0
-  else
-    run_tui
+apply_system_setup() {
+  if (( EUID != 0 )); then
+    ui_message "System setup" "Menu" "Avvia setup.sh con sudo o doas per applicare le modifiche."
+    return 0
   fi
+  if (( !(EN_TIMEZONE || EN_LOCALE || EN_KEYBOARD || EN_NETWORK || EN_WIFI) )); then
+    ui_message "System setup" "Menu" "Nessun modulo selezionato."
+    return 0
+  fi
+  local section="System setup" rc=0
+  admin_workspace || return 0
+  ui_wait "$section" "Menu" "Applicazione dei moduli confermati…"
+  # La subshell conserva errexit per fermarsi al primo errore; la TUI ne mostra l'esito.
+  trap - ERR
+  set +e
+  (
+    set -e
+    trap on_error ERR
+    mkdir -p "$(dirname "$LOG_FILE")" "$BACKUP_ROOT"
+    BACKUP_DIR=$(mktemp -d "$BACKUP_ROOT/sessione.XXXXXXXX")
+    touch "$LOG_FILE"
 
-  [[ $EUID -eq 0 ]] || die "Esegui come root per applicare le modifiche: curl -fsSL https://easylinux.fn.deltonn.it | sudo bash"
 
-  mkdir -p "$(dirname "$LOG_FILE")" "$BACKUP_DIR"
-  touch "$LOG_FILE"
-  exec > >(tee -a "$LOG_FILE") 2>&1
-  LOG_REDIRECTED=1
+    echo
+    info "Avvio configurazione su ${PRETTY_NAME:-$ID}"
+    info "Backup in: $BACKUP_DIR"
 
-  echo
-  info "Avvio configurazione su ${PRETTY_NAME:-$ID}"
-  info "Backup in: $BACKUP_DIR"
+    setup_timezone
+    setup_locale
+    setup_keyboard
+    setup_network
+    setup_wifi
 
-  setup_timezone
-  setup_locale
-  setup_keyboard
-  setup_network
-  setup_wifi
-
-  echo
-  ok "Setup completato."
-  info "Fuso: $TIMEZONE | Locale: $LOCALE | Tastiera: $KEYMAP"
-  info "Log: $LOG_FILE"
-  info "Backup: $BACKUP_DIR"
+    echo
+    ok "Esecuzione dei moduli terminata."
+    info "Log: $LOG_FILE"
+    info "Backup: $BACKUP_DIR"
+  ) > "$ADMIN_TMP/output" 2>&1
+  rc=$?
+  set -e
+  trap on_error ERR
+  if ! cat "$ADMIN_TMP/output" >> "$LOG_FILE"; then
+    printf '\nImpossibile scrivere il log in %s.\n' "$LOG_FILE" >> "$ADMIN_TMP/output"
+    rc=1
+  fi
+  if (( rc )); then admin_report "Errore $rc · System setup" "$rc"
+  else admin_report "Esito · System setup" 0; fi
 }
+
+if [[ -n "${BASH_SOURCE[0]:-}" && "${BASH_SOURCE[0]}" != "$0" ]]; then
+  return 0
+fi
 
 # Con "curl ... | sudo bash" lo stdin è la pipe che contiene lo script stesso:
 # la TUI non partirebbe e i "read" consumerebbero righe dello script.
 # In quel caso l'input viene letto dal terminale reale (/dev/tty), se disponibile.
 # Bash legge l'intero blocco if/fi prima di eseguirlo.
 if [[ ! -t 0 ]] && (: </dev/tty) 2>/dev/null; then
-  main "$@" </dev/tty
+  run_tui </dev/tty
 else
-  main "$@"
+  run_tui
 fi
 exit $?
